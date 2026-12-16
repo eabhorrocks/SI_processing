@@ -23,7 +23,7 @@ import docker
 import itertools
 from spikeinterface.exporters import export_report
 
-from sorting_metrics import compute_analyzer_extensions
+from sorting_metrics import clean_sorting, compute_analyzer_extensions
 
 
 import scipy.io as sio
@@ -107,8 +107,7 @@ for probe in range(int(no_probe)):
                                            folder=save_folder + 'probe' + str(probe) + '/sorters/kilosort4/', verbose=True,
                                            **ks4params)
 
-        probe_sorting_ks4 = si.remove_duplicated_spikes(sorting=probe_sorting_ks4, censored_period_ms=0.3,
-                                                         method='keep_first')
+        probe_sorting_ks4 = clean_sorting(probe_sorting_ks4, probe_processed)
 
         # quality metrics and waveforms
         probe_we_ks4 = si.create_sorting_analyzer(probe_sorting_ks4, probe_processed,
@@ -139,8 +138,7 @@ for probe in range(int(no_probe)):
                                            docker_image='spikeinterface/kilosort3-compiled-base:latest',
                                            **ks3params)
 
-        probe_sorting_ks3 = si.remove_duplicated_spikes(sorting=probe_sorting_ks3, censored_period_ms=0.3,
-                                                         method='keep_first')
+        probe_sorting_ks3 = clean_sorting(probe_sorting_ks3, probe_processed)
 
         probe_we_ks3 = si.create_sorting_analyzer(probe_sorting_ks3, probe_processed,
                                                    format='binary_folder',

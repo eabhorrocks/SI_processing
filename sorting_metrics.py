@@ -31,6 +31,27 @@ EXTENSIONS = {
 SPIKE_LOCATIONS = {"method": "center_of_mass"}
 
 
+def clean_sorting(sorting, recording, censored_period_ms: float = 0.3):
+    """Drop duplicated spikes, then spikes outside the recording, before building the analyzer.
+
+    Kilosort 4 can put a spike after the recording's last sample (M26024 20261216_0, sorted
+    2026-12-16 on saleem07). SpikeInterface 0.105 drops such spikes in create_sorting_analyzer,
+    but the sorting machines' version only warns ("Some spikes exceed the recording's
+    duration!"). spike_amplitudes and spike_locations are computed chunk by chunk over the
+    recording, so a spike past the end gets no value, and quality_metrics then stops with an
+    IndexError in amplitude_cutoff (1,034,326 amplitudes for 1,034,327 spikes).
+    """
+    from spikeinterface.curation import remove_duplicated_spikes, remove_excess_spikes
+
+    sorting = remove_duplicated_spikes(sorting=sorting, censored_period_ms=censored_period_ms,
+                                       method="keep_first")
+    n_before = sorting.count_total_num_spikes()
+    sorting = remove_excess_spikes(sorting, recording)
+    n_removed = n_before - sorting.count_total_num_spikes()
+    print(f"Removed {n_removed} spike(s) outside the recording ({n_before} before)")
+    return sorting
+
+
 def compute_analyzer_extensions(analyzer, job_kwargs: dict, pca_metrics: bool = False):
     analyzer.compute("random_spikes")
     analyzer.compute("waveforms", ms_before=1.0, ms_after=2.0, **job_kwargs)

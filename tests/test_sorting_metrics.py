@@ -7,7 +7,7 @@ import pytest
 import spikeinterface.full as si
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sorting_metrics import compute_analyzer_extensions  # noqa: E402
+from sorting_metrics import clean_sorting, compute_analyzer_extensions  # noqa: E402
 
 PCA_COLUMNS = {"isolation_distance", "l_ratio", "d_prime", "nn_hit_rate", "nn_miss_rate", "silhouette"}
 JOB_KWARGS = dict(n_jobs=1, chunk_duration="1s", progress_bar=False)
@@ -51,3 +51,48 @@ def test_pca_metrics_on(recording_and_sorting):
     analyzer = compute_analyzer_extensions(_analyzer(recording_and_sorting), JOB_KWARGS, pca_metrics=True)
     assert analyzer.has_extension("principal_components")
     assert {"isolation_distance", "l_ratio"} <= set(analyzer.get_extension("quality_metrics").get_data().columns)
+
+
+def _with_late_spike(recording, sorting):
+    """The sorting plus one spike after the recording's last sample, as Kilosort 4 made for
+    M26024 20261216_0."""
+    import numpy as np
+
+    spikes = sorting.to_spike_vector().copy()
+    late = spikes[-1:].copy()
+    late["sample_index"] = recording.get_num_samples() + 10
+    return si.NumpySorting(np.concatenate([spikes, late]), sorting.sampling_frequency, sorting.unit_ids)
+
+
+@pytest.fixture
+def old_si_analyzer_check(monkeypatch):
+    """SpikeInterface 0.105 drops late spikes in create_sorting_analyzer; the sorting machines'
+    older version only warns. Turn the check off to get the older behaviour here (on a version
+    without the check, there is nothing to turn off)."""
+    import spikeinterface.core.sortinganalyzer as sa
+
+    monkeypatch.setattr(sa, "has_exceeding_spikes", lambda **kwargs: False, raising=False)
+
+
+def test_late_spike_leaves_amplitudes_short_without_cleaning(recording_and_sorting, old_si_analyzer_check):
+    """The cause of the M26024 failure: the late spike gets no amplitude. On the sorting
+    machine quality_metrics then raises an IndexError; 0.105 warns and leaves those metrics NaN."""
+    recording, sorting = recording_and_sorting
+    analyzer = si.create_sorting_analyzer(_with_late_spike(recording, sorting), recording,
+                                          format="memory", sparse=True)
+    analyzer.compute(["random_spikes", "templates"])
+    analyzer.compute("spike_amplitudes", **JOB_KWARGS)
+    n_spikes = analyzer.sorting.count_total_num_spikes()
+    assert len(analyzer.get_extension("spike_amplitudes").get_data()) == n_spikes - 1
+
+
+def test_clean_sorting_drops_late_spike(recording_and_sorting, old_si_analyzer_check):
+    recording, sorting = recording_and_sorting
+    cleaned = clean_sorting(_with_late_spike(recording, sorting), recording)
+    assert cleaned.to_spike_vector()["sample_index"].max() < recording.get_num_samples()
+    analyzer = si.create_sorting_analyzer(cleaned, recording, format="memory", sparse=True)
+    analyzer = compute_analyzer_extensions(analyzer, JOB_KWARGS)
+    n_spikes = analyzer.sorting.count_total_num_spikes()
+    assert len(analyzer.get_extension("spike_amplitudes").get_data()) == n_spikes
+    assert len(analyzer.get_extension("spike_locations").get_data()) == n_spikes
+    assert "amplitude_cutoff" in analyzer.get_extension("quality_metrics").get_data().columns
