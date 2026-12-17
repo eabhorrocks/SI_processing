@@ -1,80 +1,109 @@
+"""Upload one sorted session from its local day folder to the server (last step of the batch).
 
-# get all the recordings on that day
-# allocate destination folder and move the ephys folder on the server to Beast lab user
+    python uploadToServer.py <mouse> <acquisitions> <save_date> <base_folder> <n_probes> <use_ks4> <use_ks3> <server_folder>
+
+<base_folder>/<mouse>/<save_date>/ goes to <server_folder>/<mouse>/ephys/<save_date>/Processed_<acq>[_<acq>...]/:
+    nidq_processed/          -> nidq_processed/
+    lfp/                     -> lfp/
+    SpikeSorting/            -> spike_sorting/          (without *bin, *.raw, *.dat)
+    probe<N>_preprocessed/   -> probe<N>_preprocessed/  (without *bin, *.raw, *.dat)
+
+The batch upload refuses to write into folders that already exist on the server. To finish an
+upload that stopped partway (e.g. the server ran out of space), use reupload_failed.py, which
+uses the same rules with resume=True (copy only what is missing or a different size).
+"""
 
 import os
-import os.path
-from shutil import copytree, ignore_patterns
-
-from datetime import datetime
 import sys
+from datetime import datetime
+from shutil import copy2, copytree, ignore_patterns
+
+# Recording binaries are not uploaded (the raw data is already on the server)
+SKIP_BINARIES = ignore_patterns('*bin', '*.raw', '*.dat')
 
 
-
-import scipy.io as sio
-startTime = datetime.now()
-print('Start Time:' + startTime.strftime("%m/%d/%Y, %H:%M:%S"))
-''' this section defines the animal and dates and fetch the recordings from the server to Beast'''
-
-# The first command-line argument after the script name is the mouse identifier.
-mouse = sys.argv[1]
-# All command-line arguments after `mouse` and before `save_date` are considered dates.
-dates = sys.argv[2].split(',')  # This captures all dates as a list.
-# The last command-line argument is `save_date`.
-save_date = sys.argv[3]
-local_folder = sys.argv[4]
-no_probe = sys.argv[5]
-use_ks4 = sys.argv[6].lower() in ['true', '1', 't', 'y', 'yes']
-use_ks3 = sys.argv[7].lower() in ['true', '1', 't', 'y', 'yes']
-server_folder = sys.argv[8]
-#server_folder = '/mnt/rds01/ibn-vision/DATA/SUBJECTS/'
-save_folder = local_folder + mouse + "/"
-save_folder2=save_folder+save_date
-
-catGTDir = save_folder2 + '/CatGToutput/'
-
-# create a 'Processed_Acqindexes' string
-acquisition_indices = []
-for date in dates:
-    # Gets the last part of the path, e.g., '20250902_0'
-    run_part = date.split('/')[-1] 
-    index_number = run_part.split('_')[-1]
-    acquisition_indices.append(index_number)
-
-indices_part = "".join([f"_{index}" for index in acquisition_indices])
-processed_string = "/Processed" + indices_part
-
-# Copy files
-destDir = server_folder + mouse + '/ephys/' + save_date + processed_string
-nidqDir = save_folder2 + '/nidq_processed/'
-lfpDir = save_folder2 + '/lfp/'
-spikeSortingDir = save_folder2 + '/SpikeSorting/'
-
-# get the output folder of CatGT for SI to read
-parent_dir = save_folder + save_date + '/'
-save_folder = save_folder + save_date +'/SpikeSorting/'
-
-print('Copying files to server...')
-print('server destination: ', destDir)
-print('Copying nidq files to ', destDir+'/nidq_processed/')
-copytree(nidqDir, destDir+'/nidq_processed/')
-print('Copying lfp files to ', destDir+'/lfp/')
-copytree(lfpDir, destDir+'/lfp/')
-print('Copying spike sorting files to ', destDir+'/spike_sorting/')
-copytree(spikeSortingDir, destDir+'/spike_sorting/', ignore=ignore_patterns('*bin', '*.raw', '*.dat'))
-
-print('Copying pre-processed probe data')
-for probe in range(int(no_probe)): 
-    folders_to_move = ['probe'+str(probe)+'_preprocessed']
-    for folder in folders_to_move:
-            copytree(save_folder2 + '/' + folder, destDir+'/' + folder, ignore=ignore_patterns('*bin', '*.raw', '*.dat'))
-            
-            
+def processed_folder_name(acquisitions) -> str:
+    """'Processed_0' for ['20250902/20250902_0'], 'Processed_0_2' for two acquisitions."""
+    return "Processed" + "".join("_" + acq.split('/')[-1].split('_')[-1] for acq in acquisitions)
 
 
-print('All Done! Overall it took:')
+def upload_plan(day_folder: str, dest_dir: str, n_probes: int):
+    """(source, destination, ignore) for each folder that is uploaded."""
+    plan = [
+        (os.path.join(day_folder, 'nidq_processed'), os.path.join(dest_dir, 'nidq_processed'), None),
+        (os.path.join(day_folder, 'lfp'), os.path.join(dest_dir, 'lfp'), None),
+        (os.path.join(day_folder, 'SpikeSorting'), os.path.join(dest_dir, 'spike_sorting'), SKIP_BINARIES),
+    ]
+    for probe in range(int(n_probes)):
+        name = f'probe{probe}_preprocessed'
+        plan.append((os.path.join(day_folder, name), os.path.join(dest_dir, name), SKIP_BINARIES))
+    return plan
 
-print(datetime.now() - startTime)
-print('Please delete local files!')
 
-sys.exit(0)
+def files_to_upload(day_folder: str, dest_dir: str, n_probes: int):
+    """(local file, server file, size) for every file the upload copies."""
+    out = []
+    for src, dst, ignore in upload_plan(day_folder, dest_dir, n_probes):
+        for root, dirs, files in os.walk(src):
+            skipped = ignore(root, dirs + files) if ignore else set()
+            dirs[:] = [d for d in dirs if d not in skipped]
+            for name in files:
+                if name in skipped:
+                    continue
+                local = os.path.join(root, name)
+                out.append((local, os.path.join(dst, os.path.relpath(local, src)), os.path.getsize(local)))
+    return out
+
+
+def files_still_to_copy(day_folder: str, dest_dir: str, n_probes: int):
+    """The files_to_upload entries that are missing on the server or a different size there (a
+    copy that stopped partway, e.g. when the server filled up, leaves a shorter file)."""
+    return [(local, remote, size) for local, remote, size in files_to_upload(day_folder, dest_dir, n_probes)
+            if not os.path.exists(remote) or os.path.getsize(remote) != size]
+
+
+def upload_session(day_folder: str, dest_dir: str, n_probes: int, resume: bool = False) -> None:
+    """Copy the session's outputs to dest_dir. The batch (resume=False) stops if a destination
+    folder already exists. resume=True copies only files missing on the server or a different
+    size there, so it finishes an upload that stopped partway."""
+    if not resume:
+        for src, dst, ignore in upload_plan(day_folder, dest_dir, n_probes):
+            print('Copying', src, 'to', dst, flush=True)
+            copytree(src, dst, ignore=ignore)
+        return
+    todo = files_still_to_copy(day_folder, dest_dir, n_probes)
+    print(f'Copying {len(todo)} file(s), {sum(s for _, _, s in todo) / 1e9:.2f} GB, to {dest_dir}', flush=True)
+    for local, remote, _ in todo:
+        os.makedirs(os.path.dirname(remote), exist_ok=True)
+        copy2(local, remote)
+
+
+def check_upload(day_folder: str, dest_dir: str, n_probes: int):
+    """One line for each file missing on the server or a different size there."""
+    return [f'missing on server: {remote}' if not os.path.exists(remote)
+            else f'size differs ({os.path.getsize(remote)} on server, {size} local): {remote}'
+            for _, remote, size in files_still_to_copy(day_folder, dest_dir, n_probes)]
+
+
+if __name__ == '__main__':
+    startTime = datetime.now()
+    print('Start Time:' + startTime.strftime("%m/%d/%Y, %H:%M:%S"))
+
+    mouse = sys.argv[1]
+    dates = sys.argv[2].split(',')  # acquisitions, e.g. 20250902/20250902_0,20250902/20250902_1
+    save_date = sys.argv[3]
+    local_folder = sys.argv[4]
+    no_probe = sys.argv[5]
+    server_folder = sys.argv[8]  # argv[6] and [7] (use_ks4, use_ks3) are not used here
+
+    day_folder = local_folder + mouse + '/' + save_date
+    destDir = server_folder + mouse + '/ephys/' + save_date + '/' + processed_folder_name(dates)
+
+    print('Copying files to server...')
+    print('server destination: ', destDir)
+    upload_session(day_folder, destDir, int(no_probe))
+
+    print('All Done! Overall it took:')
+    print(datetime.now() - startTime)
+    print('Please delete local files!')
+    sys.exit(0)
